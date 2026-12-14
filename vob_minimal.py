@@ -7560,6 +7560,320 @@ def _detect_liquidity_pools(df, spot_price, mem=None, tol=12.0, lookback=75):
     return {'above': pools_above[:4], 'below': pools_below[:4]}
 
 
+def _liquidity_grab_read(df, spot_price, pools, oi_floor=None, oi_ceiling=None,
+                         regime=None, option_data=None, mem=None, fut_oi=None,
+                         window=15, min_rr=1.5):
+    """🧲 Liquidity-grab confirmation — has a stop-shelf been taken AND is the
+    sweep finished? Built on the pools `_detect_liquidity_pools` already maps,
+    plus three more pool classes it does not: the opening-range high/low and
+    single swing highs/lows (5 bars each side), and PDH/PDL from `mem` even
+    when spot has already moved past them (so a breakdown can be called FAILED).
+
+    A sweep is a CLOSED candle, today, within the last `window` bars, that
+    wicked through a pool by >= max(2pts, 25% ATR) and CLOSED back inside.
+
+    CORE checks (decide the status):
+      swept · reclaimed & held (no close beyond the pool, sweep extreme not
+      undercut) · displacement candle (body >= 1.5x average) · structure shift
+      (post-sweep close beyond the last pre-sweep swing)
+    SUPPORT checks (True / False / None=n/a — they grade, never decide):
+      volume spike · OI wall near the level · OI CHANGE (put/call writing at
+      the level) · futures OI state · 15m+1h trend · Market Picture regime ·
+      session window · fair value gap · absorption (opposing bodies shrinking)
+      · retest holds (None until price actually retests)
+    status: NONE | FORMING | CONFIRMED | FAILED.  grade A/B/C on CONFIRMED.
+    Target = nearest untouched opposite pool at least max(8pts, 3 ATR) away;
+    stop = just beyond the sweep extreme.  Advisory only — it never feeds the
+    regime vote or any entry gate.  Returns None when data is insufficient."""
+    try:
+        if df is None or getattr(df, 'empty', True) or len(df) < 25 or not spot_price:
+            return None
+        closed = df.iloc[:-1].reset_index(drop=True)      # last bar is still forming
+        n = len(closed)
+        hi = closed['high'].astype(float).values
+        lo = closed['low'].astype(float).values
+        op = closed['open'].astype(float).values
+        cl = closed['close'].astype(float).values
+        atr = float((hi[-20:] - lo[-20:]).mean()) or 1.0
+        avg_body = float(abs(cl[-20:] - op[-20:]).mean()) or 0.5
+        pierce = max(2.0, 0.25 * atr)
+        vol = None
+        if 'volume' in closed.columns:
+            v = closed['volume'].astype(float).values
+            if v[-20:].sum() > 0:
+                vol = v
+        # ---- today's bars (df can carry yesterday) ----------------------
+        has_dt, t0, tm = False, 0, None
+        if 'datetime' in closed.columns:
+            try:
+                _d = closed['datetime'].dt.date.values.tolist()
+                t0 = _d.index(_d[-1])
+                tm = (closed['datetime'].dt.hour * 60 + closed['datetime'].dt.minute).values
+                has_dt = True
+            except Exception:
+                has_dt, t0, tm = False, 0, None
+        pools = pools or {}
+        mem = mem or {}
+
+        # ---- pool universe ------------------------------------------------
+        U = []
+
+        def _same(a, b):
+            return a == 'both' or b == 'both' or a == b
+
+        def _add(price, kind, side, touched, born=-1):
+            price = float(price)
+            for q in U:
+                if _same(q['side'], side) and abs(q['price'] - price) <= 12.0:
+                    return
+            U.append({'price': round(price, 1), 'kind': kind, 'side': side,
+                      'touched': bool(touched), 'born': born})
+        for pl in (pools.get('below') or []):
+            _add(pl['price'], pl['kind'], 'both' if pl['kind'] == 'round' else 'low',
+                 pl.get('touched'))
+        for pl in (pools.get('above') or []):
+            _add(pl['price'], pl['kind'], 'both' if pl['kind'] == 'round' else 'high',
+                 pl.get('touched'))
+        td_hi, td_lo = float(hi[t0:].max()), float(lo[t0:].min())
+        try:
+            if mem.get('prev_high'):
+                _add(mem['prev_high'], 'PDH', 'high', td_hi > float(mem['prev_high']) + 2)
+            if mem.get('prev_low'):
+                _add(mem['prev_low'], 'PDL', 'low', td_lo < float(mem['prev_low']) - 2)
+        except Exception:
+            pass
+        if has_dt:                                         # opening range 9:15-9:29
+            try:
+                orb = [k for k in range(t0, n) if 555 <= tm[k] < 570]
+                if len(orb) >= 10 and tm[n - 1] >= 570:
+                    orh = float(max(hi[k] for k in orb))
+                    orl = float(min(lo[k] for k in orb))
+                    nxt = orb[-1] + 1
+                    _add(orh, 'OR-high', 'high', nxt < n and (hi[nxt:] > orh + 2).any(), orb[-1])
+                    _add(orl, 'OR-low', 'low', nxt < n and (lo[nxt:] < orl - 2).any(), orb[-1])
+            except Exception:
+                pass
+        sw = 0                                             # single swings, most recent first
+        for k in range(n - 6, max(t0, 0) + 4, -1):
+            if sw >= 8:
+                break
+            win_h, win_l = hi[k - 5:k + 6], lo[k - 5:k + 6]
+            if hi[k] >= win_h.max():
+                _add(hi[k], 'swing-high', 'high', (hi[k + 1:] > hi[k] + 2).any(), k)
+                sw += 1
+            if lo[k] <= win_l.min():
+                _add(lo[k], 'swing-low', 'low', (lo[k + 1:] < lo[k] - 2).any(), k)
+                sw += 1
+        _PRIO = {'eq-highs': 0, 'eq-lows': 0, 'PDH': 1, 'PDL': 1, 'OR-high': 1,
+                 'OR-low': 1, 'round': 2, 'swing-high': 3, 'swing-low': 3}
+
+        # ---- find the most recent sweep ------------------------------------
+        start = max(t0, n - window)
+
+        def _find(side):
+            best = None
+            for pl in U:
+                if (side == 'long' and pl['side'] == 'high') or \
+                        (side == 'short' and pl['side'] == 'low'):
+                    continue
+                lv = pl['price']
+                for i in range(n - 1, start - 1, -1):
+                    if i <= pl['born']:
+                        break
+                    if side == 'long' and lo[i] <= lv - pierce and cl[i] > lv:
+                        pass
+                    elif side == 'short' and hi[i] >= lv + pierce and cl[i] < lv:
+                        pass
+                    else:
+                        continue
+                    pr = _PRIO.get(pl['kind'], 3)
+                    if best is None or i > best[0] or (i == best[0] and pr < best[2]):
+                        best = (i, pl, pr)
+                    break
+            return best
+        b_long, b_short = _find('long'), _find('short')
+        if not b_long and not b_short:
+            return {'status': 'NONE', 'side': None}
+        if b_long and (not b_short or b_long[0] >= b_short[0]):
+            side, (i, pl, _) = 'long', b_long
+        else:
+            side, (i, pl, _) = 'short', b_short
+        lv = float(pl['price'])
+        S = 1 if side == 'long' else -1
+        after = slice(i + 1, n)
+        has_after = i + 1 < n
+
+        # ---- core checks -----------------------------------------------------
+        if side == 'long':
+            ext = float(lo[i])
+            held = bool((not has_after) or ((cl[after] > lv).all() and lo[after].min() >= ext))
+            failed = bool(has_after and ((cl[after] < lv).any() or lo[after].min() < ext - pierce))
+            dbars = [j for j in range(i, n) if (cl[j] - op[j]) >= 1.5 * avg_body]
+            pre = hi[max(0, i - 5):i]
+            mss = bool(len(pre) and has_after and (cl[after] > pre.max()).any())
+        else:
+            ext = float(hi[i])
+            held = bool((not has_after) or ((cl[after] < lv).all() and hi[after].max() <= ext))
+            failed = bool(has_after and ((cl[after] > lv).any() or hi[after].max() > ext + pierce))
+            dbars = [j for j in range(i, n) if (op[j] - cl[j]) >= 1.5 * avg_body]
+            pre = lo[max(0, i - 5):i]
+            mss = bool(len(pre) and has_after and (cl[after] < pre.min()).any())
+        disp = bool(dbars)
+        d_idx = dbars[0] if dbars else None
+
+        # ---- support checks ----------------------------------------------------
+        v_ok = None
+        if vol is not None:
+            v_ok = bool(vol[i] >= 1.5 * float(vol[-20:].mean()))
+        wall = oi_floor if side == 'long' else oi_ceiling
+        oi_wall = bool(abs(float(wall[0]) - lv) <= 60) if wall else None
+        # OI CHANGE — writing building at the level; heavy opposite writing overhead
+        oi_chg, oi_cap = None, False
+        try:
+            ds = (option_data or {}).get('df_summary') if option_data else None
+            need = {'Strike', 'changeinOpenInterest_CE', 'changeinOpenInterest_PE'}
+            if ds is not None and not getattr(ds, 'empty', True) and need <= set(ds.columns):
+                stk = ds['Strike'].astype(float)
+                ce_c = ds['changeinOpenInterest_CE'].astype(float).fillna(0)
+                pe_c = ds['changeinOpenInterest_PE'].astype(float).fillna(0)
+                if side == 'long':
+                    m = (stk >= lv - 100) & (stk <= lv)
+                    w_own, w_opp = float(pe_c[m].sum()), float(ce_c[m].sum())
+                    ov = float(ce_c[(stk > spot_price) & (stk <= spot_price + 100)].sum())
+                else:
+                    m = (stk >= lv) & (stk <= lv + 100)
+                    w_own, w_opp = float(ce_c[m].sum()), float(pe_c[m].sum())
+                    ov = float(pe_c[(stk < spot_price) & (stk >= spot_price - 100)].sum())
+                oi_chg = bool(w_own > 0 and w_own > w_opp)
+                oi_cap = bool(ov >= 1e5 and ov > 1.5 * max(w_own, 0.0))
+        except Exception:
+            oi_chg, oi_cap = None, False
+        # futures OI (day-level state): new longs/shorts in the trade direction
+        fut_ok, fut_state = None, None
+        try:
+            fs = getattr(fut_oi, 'futures_oi_state', None) or (
+                fut_oi.get('futures_oi_state') if isinstance(fut_oi, dict) else None)
+            fl = str(fs or '').lower()
+            if fl and 'unknown' not in fl and 'flat' not in fl:
+                fut_state = str(fs)
+                fut_ok = bool('build' in fl and (('long' in fl) == (side == 'long')))
+        except Exception:
+            fut_ok, fut_state = None, None
+        # higher-timeframe trend: 15m EMA slope + 1h close direction
+        htf = None
+        try:
+            if has_dt:
+                s = closed.set_index('datetime')['close'].astype(float)
+                c15 = s.resample('15min').last().dropna()
+                c60 = s.resample('60min').last().dropna()
+                d15 = d60 = 0
+                if len(c15) >= 10:
+                    ema = c15.ewm(span=8, adjust=False).mean()
+                    if c15.iloc[-1] > ema.iloc[-1] and ema.iloc[-1] > ema.iloc[-3]:
+                        d15 = 1
+                    elif c15.iloc[-1] < ema.iloc[-1] and ema.iloc[-1] < ema.iloc[-3]:
+                        d15 = -1
+                if len(c60) >= 2:
+                    d60 = 1 if c60.iloc[-1] > c60.iloc[-2] else (-1 if c60.iloc[-1] < c60.iloc[-2] else 0)
+                if len(c15) >= 10 or len(c60) >= 2:
+                    tot = (d15 + d60) * S
+                    htf = True if tot > 0 else (False if tot < 0 else None)
+        except Exception:
+            htf = None
+        reg_ok = None
+        if regime in ('UP', 'DOWN'):
+            reg_ok = (regime == 'UP') == (side == 'long')
+        # session window of the sweep bar
+        sess, sess_lbl = None, 'Session window'
+        if has_dt:
+            t = int(tm[i])
+            if 555 <= t <= 585 or 885 <= t <= 930:
+                sess, sess_lbl = True, 'Key session window'
+            elif 690 <= t <= 810:
+                sess, sess_lbl = False, 'Midday sweep (weak)'
+        # fair value gap left by the move away from the sweep
+        fvg = None
+        gmin = max(1.0, 0.15 * atr)
+        for j in range(max(i, 1), n - 1):
+            if side == 'long' and lo[j + 1] - hi[j - 1] >= gmin:
+                fvg = (float(hi[j - 1]), float(lo[j + 1]))
+                break
+            if side == 'short' and lo[j - 1] - hi[j + 1] >= gmin:
+                fvg = (float(hi[j + 1]), float(lo[j - 1]))
+                break
+        # absorption: opposing-body pressure after the sweep vs before it
+        absorb = None
+        if has_after:
+            if side == 'long':
+                pre_p = float(np.maximum(op[max(0, i - 5):i] - cl[max(0, i - 5):i], 0).mean()) if i > 0 else 0.0
+                post_p = float(np.maximum(op[after] - cl[after], 0).mean())
+            else:
+                pre_p = float(np.maximum(cl[max(0, i - 5):i] - op[max(0, i - 5):i], 0).mean()) if i > 0 else 0.0
+                post_p = float(np.maximum(cl[after] - op[after], 0).mean())
+            if pre_p > 0:
+                absorb = bool(post_p <= 0.6 * pre_p)
+        # retest of the swept level after the displacement — None until it happens
+        retest = None
+        if d_idx is not None:
+            zone = lv + S * max(0.5 * atr, 3.0)
+            for k in range(d_idx + 1, n):
+                if side == 'long' and lo[k] <= zone and cl[k] > lv and lo[k] >= ext:
+                    retest = True
+                    break
+                if side == 'short' and hi[k] >= zone and cl[k] < lv and hi[k] <= ext:
+                    retest = True
+                    break
+
+        checks = [('Swept pool', True),
+                  ('Reclaimed & held', held and not failed),
+                  ('Displacement', disp),
+                  ('Structure shift', mss),
+                  ('Volume spike', v_ok),
+                  ('OI wall', oi_wall),
+                  ('OI change', oi_chg),
+                  ('Futures OI', fut_ok),
+                  ('15m/1h trend', htf),
+                  ('Regime', reg_ok),
+                  (sess_lbl, sess),
+                  ('Fair value gap', bool(fvg)),
+                  ('Absorption', absorb),
+                  ('Retest holds' if retest else 'Retest pending', retest)]
+        core = [c[1] for c in checks[:4]]
+        status = ('FAILED' if failed else 'CONFIRMED' if all(core) else 'FORMING')
+        # ---- target / stop / R:R ----------------------------------------------
+        tgt = None
+        mind = max(8.0, 3.0 * atr)
+        opp = [q for q in U
+               if not q['touched']
+               and ((q['side'] in ('high', 'both') and q['price'] >= spot_price + mind)
+                    if side == 'long' else
+                    (q['side'] in ('low', 'both') and q['price'] <= spot_price - mind))]
+        if opp:
+            q = min(opp, key=lambda z: abs(z['price'] - spot_price))
+            tgt = {'price': float(q['price']), 'kind': q['kind']}
+        stop = ext - 2.0 if side == 'long' else ext + 2.0
+        rr = None
+        if tgt:
+            risk = abs(spot_price - stop)
+            rr = round(abs(tgt['price'] - spot_price) / risk, 2) if risk > 0.5 else None
+        rr_ok = bool(rr is not None and rr >= min_rr)
+        sup_ap = [c[1] for c in checks[4:] if c[1] is not None]
+        ratio = (sum(1 for x in sup_ap if x) / len(sup_ap)) if sup_ap else 0.0
+        grade = None
+        if status == 'CONFIRMED':
+            grade = 'A' if (ratio >= 0.7 and rr_ok and not oi_cap) else \
+                    'B' if ratio >= 0.5 else 'C'
+        applicable = [c[1] for c in checks if c[1] is not None]
+        return {'status': status, 'side': side,
+                'pool': {'price': lv, 'kind': pl['kind']},
+                'bars_ago': int(n - 1 - i), 'checks': checks,
+                'score': f"{sum(1 for x in applicable if x)}/{len(applicable)}",
+                'target': tgt, 'stop': round(float(stop), 1), 'rr': rr, 'rr_ok': rr_ok,
+                'grade': grade, 'fvg': fvg, 'oi_cap': oi_cap, 'fut_state': fut_state}
+    except Exception:
+        return None
+
+
 def _candle_sweep_reclaim(df, level, kind, wick_min=5.0, bars=3):
     """Detect a just-completed sweep-and-reclaim at a level from the last few
     CLOSED candles: price wicked beyond the level by >= wick_min pts but closed
@@ -8301,6 +8615,15 @@ def compute_market_picture(spot_price, df, option_data, cat_scores=None):
             df, spot_price, st.session_state.get('_mios_market_memory'))
     except Exception:
         liq_pools = {'above': [], 'below': []}
+    # 🧲 Has the liquidity been grabbed, and where does it point? (advisory)
+    try:
+        liq_grab = _liquidity_grab_read(
+            df, spot_price, liq_pools, oi_floor=oi_floor, oi_ceiling=oi_ceiling,
+            regime=regime, option_data=option_data,
+            mem=st.session_state.get('_mios_market_memory'),
+            fut_oi=st.session_state.get('_futures_oi'))
+    except Exception:
+        liq_grab = None
 
     return {'regime': regime, 'em': em, 'p_up': p_up, 'p_down': p_down, 'p_side': p_side,
             'reasons': reasons, 'sup': sup, 'res': res, 'atm_bias': atm_bias,
@@ -8310,7 +8633,7 @@ def compute_market_picture(spot_price, df, option_data, cat_scores=None):
             'global_bias': global_bias, 'news_bias': news_bias,
             'commodity_bias': commodity_bias, 'sector_bias': sector_bias,
             'entry_gate': entry_gate,
-            'liq_pools': liq_pools, 'vwap': _vwap_val, 'oi_pin': oi_pin,
+            'liq_pools': liq_pools, 'liq_grab': liq_grab, 'vwap': _vwap_val, 'oi_pin': oi_pin,
             'oi_floor': oi_floor, 'oi_ceiling': oi_ceiling, 'playbook': playbook}
 
 
@@ -8473,6 +8796,57 @@ def render_market_picture(spot_price, df, option_data, cat_scores=None):
                 f"🎯 <b>Liquidity pools</b> (likely stops · ✓=swept): "
                 f"above {_ab_s or '—'} &nbsp;|&nbsp; below {_bl_s or '—'}"
                 f" <span style='color:#777;'>(untouched pools act as magnets)</span></div>")
+    except Exception:
+        pass
+    # 🧲 Liquidity-grab status — has a pool been taken, is the sweep finished,
+    # and where does it point? Probability filter, not a prediction.
+    try:
+        _lg = mp.get('liq_grab')
+        if _lg and _lg.get('status') in ('CONFIRMED', 'FORMING', 'FAILED'):
+            _st = _lg['status']
+            _sc = {'CONFIRMED': '#00ff88', 'FORMING': '#ffd000', 'FAILED': '#ff4444'}[_st]
+            _dir = 'UP' if _lg['side'] == 'long' else 'DOWN'
+            _core_c, _sup_c = _lg['checks'][:4], _lg['checks'][4:]
+            _mark = lambda ok: '✅' if ok else '❌'
+            _chk_core = ' · '.join(f"{_mark(ok)}{lbl}" for lbl, ok in _core_c)
+            _chk_sup = ' · '.join(f"{_mark(ok)}{lbl}" for lbl, ok in _sup_c if ok is not None)
+            _na = [lbl for lbl, ok in _sup_c if ok is None]
+            _tg = _lg.get('target')
+            _grade = (f" · grade <b style='color:{_sc};'>{_lg['grade']}</b>"
+                      if _lg.get('grade') else '')
+            if _st == 'FAILED':
+                _go = (f"price accepted beyond ₹{_lg['pool']['price']:.0f} — "
+                       f"treat as a <b>breakdown</b>, not a grab")
+            elif _st == 'FORMING':
+                _go = 'sweep done, wait for displacement + structure shift before acting'
+            elif _tg:
+                _rrt = (f"R:R {_lg['rr']:.1f}" if _lg.get('rr') else 'R:R n/a')
+                _flag = '' if _lg.get('rr_ok') else \
+                    " <span style='color:#ff8844;'>(R:R below 1.5 — skip)</span>"
+                _go = (f"likely draw → <b style='color:{_sc};'>₹{_tg['price']:.0f}</b> "
+                       f"({_tg['kind']}) · stop beyond ₹{_lg['stop']:.0f} · {_rrt}{_flag}")
+            else:
+                _go = 'no untouched pool ahead — no clean target'
+            _extra = ''
+            if _lg.get('fvg') and _st != 'FAILED':
+                _extra += (f" · FVG ₹{_lg['fvg'][0]:.0f}–₹{_lg['fvg'][1]:.0f} "
+                           f"(retest area)")
+            if _lg.get('fut_state'):
+                _extra += f" · futures: {_lg['fut_state']}"
+            if _lg.get('oi_cap') and _st != 'FAILED':
+                _extra += (" · <span style='color:#ff8844;'>⚠ heavy opposite OI writing "
+                           "just ahead — may cap the move</span>")
+            _atm_line += (
+                f"<div style='color:#ddd;font-size:13px;margin-top:4px;'>"
+                f"🧲 <b>Liquidity grab</b>: <b style='color:{_sc};'>{_st} {_dir}</b> "
+                f"— swept ₹{_lg['pool']['price']:.0f} ({_lg['pool']['kind']}) "
+                f"{_lg['bars_ago']} bar(s) ago · checks {_lg['score']}{_grade}<br>"
+                f"<span style='font-size:12px;color:#bbb;'>core: {_chk_core}</span><br>"
+                f"<span style='font-size:12px;color:#bbb;'>support: {_chk_sup or '—'}</span><br>"
+                f"<span style='font-size:12px;color:#bbb;'>➜ {_go}{_extra}</span>"
+                + (f"<br><span style='font-size:11px;color:#777;'>n/a: {', '.join(_na)}</span>"
+                   if _na else '')
+                + "</div>")
     except Exception:
         pass
     # Option Chain ATM bias line (also votes in the regime above)

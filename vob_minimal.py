@@ -43,7 +43,7 @@ from indicators.volume_delta import calculate_volume_delta
 from indicators import order_flow as _of
 
 st.set_page_config(
-    page_title="Nifty Trading & Options Analyzer",
+    page_title="Safety Materials",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded"

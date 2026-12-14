@@ -48,7 +48,7 @@ from .theme import (BEAR, BULL, FAINT, GRID, INK, MICRO, MUTED, PANEL_BG,
 UNKNOWN = "UNKNOWN"
 
 #: The app's name, in one place. The `st.title` it replaces hard-coded it.
-APP_NAME = "Nifty Trading & Options Analyzer"
+APP_NAME = "Safety Materials"
 
 #: Shown in the footer so a screenshot says which build produced it.
 CHROME_VERSION = "chrome.2"

@@ -86,18 +86,12 @@ def _esc(v) -> str:
 
 def tab_title(spot: Any = None, bias: Any = None,
               name: str = APP_NAME) -> str:
-    """`🟢 24,650.30 · NIFTY` — price first, because that is what a glance at a
-    background tab is for.
+    """The browser tab title: always the plain app name.
 
-    The app name comes last and is dropped entirely once there is a price: a
-    tab is ~20 characters wide, and a name that pushes the number out of view
-    defeats the point of putting it there.
+    Spot price and bias are intentionally not shown in the tab any more;
+    `spot` and `bias` are accepted only so existing callers keep working.
     """
-    px = _num(spot)
-    emoji = bias_emoji(bias)
-    if px is None:
-        return f"{emoji} {name}" if _txt(bias) else name
-    return f"{emoji} {px:,.2f} · NIFTY"
+    return name
 
 
 def tab_title_script(title: str) -> str:

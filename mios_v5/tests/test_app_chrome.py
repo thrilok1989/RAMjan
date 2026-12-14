@@ -20,28 +20,11 @@ SRC = ROOT / "mios_v5" / "ui" / "app_chrome.py"
 #  the browser tab
 # ══════════════════════════════════════════════════════════════════════
 
-def test_the_tab_leads_with_the_price():
-    """A background tab is ~20 characters wide. The number is the reason to
-    look at it, so the app name is dropped once there is one."""
-    title = C.tab_title(24650.3, "BULLISH")
-    assert title.startswith("🟢")
-    assert "24,650.30" in title
-    assert C.APP_NAME not in title
-
-
-def test_the_bias_reaches_the_tab_as_a_coloured_glyph():
-    """A tab renders plain text — no markup, no styling, no colour. An emoji is
-    the only coloured thing it can show."""
-    assert C.tab_title(24650.3, "STRONG BULLISH").startswith("🟢")
-    assert C.tab_title(24650.3, "BEARISH").startswith("🔴")
-    assert C.tab_title(24650.3, "NEUTRAL").startswith("🟡")
-    assert C.tab_title(24650.3, None).startswith("⚪")
-
-
-def test_a_missing_spot_leaves_the_price_out_rather_than_printing_zero():
-    assert "0.00" not in C.tab_title(None, "BULLISH")
-    assert C.APP_NAME in C.tab_title(None, "BULLISH")
-    assert C.tab_title(None, None) == C.APP_NAME
+def test_the_tab_shows_only_the_app_name():
+    """The tab is the plain app name — no price, no bias glyph, no ticker."""
+    for spot, bias in [(24650.3, "BULLISH"), (24650.3, "BEARISH"),
+                       (None, "BULLISH"), (None, None)]:
+        assert C.tab_title(spot, bias) == C.APP_NAME
 
 
 def test_the_title_script_targets_the_parent_document():

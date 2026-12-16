@@ -746,6 +746,16 @@ POC_SHIFT_ALERTS_DEFAULT = False
 #    alerted ONCE — the existing structure at load is seeded silently, never
 #    replayed. `_notify_chart_formations` owns the memory and the send.
 FORMATION_ALERTS_DEFAULT = True
+#: A high-volume pivot is DRAWN on the chart from a normalised score of 2.0, but
+#: only ALERTED from this score up — at 2.0 the options legs produced a message
+#: every few seconds. (The "×" in the alert is this normalised score — a 10-bar
+#: volume sum against the day's 95th-percentile level — not a multiple of the
+#: average bar.)  Lower it to hear more, raise it to hear less.
+FORMATION_HVP_MIN_NORM = 3.0
+#: At most one high-volume-pivot alert per chart per this many seconds. Pivots
+#: that form inside the window are remembered (never replayed) and counted into
+#: the next alert as "+N more".
+FORMATION_ALERT_COOLDOWN_S = 60
 
 # ── Leg LTP → HVP-line touch alert ─────────────────────────────────────
 # Telegram when an option LTP (call or put) comes within ±5 of one of ITS OWN
@@ -12018,6 +12028,68 @@ def _notify_poc_shifts():
         pass  # an alert must never take the cycle down
 
 
+def _hvp_flow_context(chart, label, pivot, window=15):
+    """Who was probably behind a high-volume pivot, and is CALL or PUT heavier?
+
+    (1) `buy_pct` — the estimated buy share of the volume behind the pivot, from
+        `indicators.order_flow.split` (where each 1-min candle closed inside its
+        range) over the same 10 bars `high_volume_pivots` scored. The pivot is
+        matched to the leg's candles by its bar index, falling back to the most
+        recent bar at that exact price; if neither matches, the key is omitted
+        rather than guessed.
+    (2) `ce_vol` / `pe_vol` — volume over the last `window` bars summed across
+        the current ATM±1 call legs and put legs.
+
+    Estimates from candles, not tick data. Returns {} when nothing is known; any
+    failure just drops that part."""
+    out = {}
+    try:
+        legs = st.session_state.get('_atm_leg_dfs') or {}
+    except Exception:
+        return out
+    try:
+        df = legs.get(label)
+        if df is not None and not getattr(df, 'empty', True) and 'volume' in df.columns:
+            col = 'high' if str(pivot.get('side')).upper() == 'HIGH' else 'low'
+            px = float(pivot.get('price'))
+            i = pivot.get('index')
+            i = int(i) if i is not None else -1
+            if not (0 <= i < len(df) and abs(float(df[col].iloc[i]) - px) < 0.011):
+                vals = df[col].astype(float).values
+                hits = [k for k in range(len(vals) - 5) if abs(vals[k] - px) < 0.011]
+                i = hits[-1] if hits else -1
+            if i >= 0:
+                got = _of.split(df)
+                if not _of.is_missing(got):
+                    _b, _s = got
+                    lo_i = max(0, i - 9)
+                    bw = float(_b.iloc[lo_i:i + 1].sum())
+                    sw = float(_s.iloc[lo_i:i + 1].sum())
+                    if bw + sw > 0:
+                        out['buy_pct'] = round(100.0 * bw / (bw + sw))
+    except Exception:
+        pass
+    try:
+        ce = pe = 0.0
+        has_ce = has_pe = False
+        for tag, d in legs.items():
+            if d is None or getattr(d, 'empty', True) or 'volume' not in d.columns:
+                continue
+            v = float(d['volume'].astype(float).iloc[-window:].sum())
+            padded = f' {tag} '
+            if ' CE ' in padded:
+                ce += v
+                has_ce = True
+            elif ' PE ' in padded:
+                pe += v
+                has_pe = True
+        if has_ce and has_pe and ce + pe > 0:
+            out['ce_vol'], out['pe_vol'], out['window'] = ce, pe, window
+    except Exception:
+        pass
+    return out
+
+
 def _notify_chart_formations():
     """📐 Telegram note when a new high-volume pivot or a new VOB forms.
 
@@ -12052,8 +12124,12 @@ def _notify_chart_formations():
         seen = st.session_state.setdefault('_formation_seen', {})
 
         def _emit(kind, chart, items, sig_of, msg_of, dp):
-            # (chart, kind) → the set of signatures already alerted (or seeded).
-            key = f"{kind}:{chart}"
+            # (kind, chart, LEG) → the signatures already alerted (or seeded).
+            # The leg's label is part of the key on purpose: when spot moves and
+            # the ATM option rolls (CE 25750 → CE 25800) the new strike is a NEW
+            # chart that must be seeded silently. Keyed by chart alone, a whole
+            # day of the new strike's pivots looked "new" and went out as a burst.
+            key = f"{kind}:{chart}:{labels.get(chart)}"
             item_by_sig = {}
             order = []
             for it in items or ():
@@ -12067,13 +12143,37 @@ def _notify_chart_formations():
             # `diff` owns the seed-vs-diff rule: first observation seeds silently.
             to_alert, updated = _fa.diff(order, seen.get(key))
             seen[key] = updated
-            for s in to_alert:
-                try:
-                    # → the alert bot, not the main stream (owner's request).
-                    send_formation_alert(
-                        msg_of(chart, labels.get(chart), item_by_sig[s], dp))
-                except Exception:
-                    pass
+            if kind != 'hvp':
+                for s in to_alert:
+                    try:
+                        # → the alert bot, not the main stream (owner's request).
+                        send_formation_alert(
+                            msg_of(chart, labels.get(chart), item_by_sig[s], dp))
+                    except Exception:
+                        pass
+                return
+            # ── high-volume pivots: quality floor + cooldown ─────────────────
+            def _nm(it):
+                return _fa._f(it.get('norm')) or 0.0
+            fresh = [item_by_sig[s] for s in to_alert
+                     if _nm(item_by_sig[s]) >= FORMATION_HVP_MIN_NORM]
+            if not fresh:
+                return
+            _cd = st.session_state.setdefault('_formation_cooldown', {})
+            slot = _cd.setdefault(f"{kind}:{chart}", {'t': 0.0, 'held': 0})
+            now_t = time.time()
+            if now_t - slot['t'] < FORMATION_ALERT_COOLDOWN_S:
+                slot['held'] += len(fresh)      # remembered, counted next time
+                return
+            best = max(fresh, key=_nm)          # the strongest of what is new
+            more = slot['held'] + len(fresh) - 1
+            slot['t'], slot['held'] = now_t, 0
+            try:
+                flow = _hvp_flow_context(chart, labels.get(chart), best)
+                send_formation_alert(msg_of(chart, labels.get(chart), best, dp,
+                                            flow=flow, more=more))
+            except Exception:
+                pass
 
         # VOB formation was paused by the owner (too noisy); HVP stays on. The
         # seeding still runs when it is re-enabled — `diff` seeds on first sight

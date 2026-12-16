@@ -76,9 +76,80 @@ def hvp_signature(pivot: Mapping[str, Any],
     return (side, round(price, decimals), pivot.get("confirmed_at"))
 
 
+def _qty(x: float) -> str:
+    """Contracts, compactly: 85k, 1.2L."""
+    if x >= 1e5:
+        return f"{x / 1e5:.1f}L"
+    if x >= 1e3:
+        return f"{x / 1e3:.0f}k"
+    return f"{x:.0f}"
+
+
+def flow_line(chart: str, flow: Optional[Mapping[str, Any]]) -> str:
+    """Who was probably behind a high-volume pivot, and which side is heavier.
+
+    `flow` comes from the app (it owns the candles): `buy_pct` — the estimated
+    buy share of the volume behind the pivot — and `ce_vol` / `pe_vol` over the
+    last `window` bars across the ATM±1 legs. Any key may be missing; an empty
+    string comes back when nothing is known.
+
+    Honest about what it is: the buy/sell split is estimated from where each
+    1-minute candle closed inside its range, not from tick data, so it is a lean,
+    not a fact — and the line says so.
+
+    Reading an OPTION's buy/sell needs the leg, because the same buying means
+    opposite things: call buying is bullish, put buying is bearish; call
+    selling/writing is bearish-or-capping, put selling/writing is bullish.
+    """
+    if not flow:
+        return ""
+    lines: List[str] = []
+    bp = _f(flow.get("buy_pct"))
+    if bp is not None:
+        sp = 100.0 - bp
+        if bp >= 60:
+            lead, side = "BUY-led", "buy"
+        elif bp <= 40:
+            lead, side = "SELL-led", "sell"
+        else:
+            lead, side = "MIXED", "mixed"
+        meaning = {
+            ("CALL", "buy"): "call buying — bullish lean",
+            ("CALL", "sell"): "call selling/writing — bearish or capping lean",
+            ("PUT", "buy"): "put buying — bearish lean",
+            ("PUT", "sell"): "put selling/writing — bullish lean",
+        }.get((chart, side), "no clear side" if side == "mixed" else "")
+        tail = f" — {meaning}" if meaning else ""
+        lines.append(f"📊 Volume est.: <b>{lead}</b> "
+                     f"({bp:.0f}% buy / {sp:.0f}% sell){tail}")
+    ce, pe = _f(flow.get("ce_vol")), _f(flow.get("pe_vol"))
+    if ce is not None and pe is not None and ce + pe > 0:
+        w = int(flow.get("window") or 15)
+        if pe <= 0:
+            word = "CALL much heavier"
+        elif ce <= 0:
+            word = "PUT much heavier"
+        else:
+            r = ce / pe
+            word = (f"CALL heavier ({r:.1f}×)" if r >= 1.2 else
+                    f"PUT heavier ({1 / r:.1f}×)" if r <= 1 / 1.2 else "balanced")
+        lines.append(f"⚖️ Call vs Put volume (last {w} min, ATM±1): "
+                     f"<b>{word}</b> — CE {_qty(ce)} vs PE {_qty(pe)}")
+    if not lines:
+        return ""
+    lines.append("<i>(estimated from 1-min candles, not tick data)</i>")
+    return "\n" + "\n".join(lines)
+
+
 def hvp_message(chart: str, label: Optional[str], pivot: Mapping[str, Any],
-                decimals: int = 0) -> str:
-    """One new pivot → the Telegram/alert text."""
+                decimals: int = 0, flow: Optional[Mapping[str, Any]] = None,
+                more: int = 0) -> str:
+    """One new pivot → the Telegram/alert text.
+
+    `flow` (optional) adds the buy/sell lean and the call-vs-put volume; `more`
+    says how many further new pivots were held back by the cooldown since the
+    last alert. Both default to nothing, so the plain message is unchanged.
+    """
     label = label or chart
     side = str(pivot.get("side") or "").upper()
     price = _f(pivot.get("price"))
@@ -88,12 +159,16 @@ def hvp_message(chart: str, label: Optional[str], pivot: Mapping[str, Any],
     icon = "🔺" if side == "HIGH" else "🔻"
     vol = f" on {norm:.1f}× volume" if norm is not None else ""
     price_s = "—" if price is None else f"₹{price:,.{decimals}f}"
+    extra = (f"\n(+{int(more)} more high-volume pivot"
+             f"{'s' if int(more) != 1 else ''} since the last alert)"
+             if more and int(more) > 0 else "")
     from . import bias_ball as _bb
     return _bb.prefix(
         _bb.hvp_bias(chart, side),
         f"{icon} <b>New high-volume {kind} — {label}</b>\n"
         f"A high-volume swing {kind} formed at {price_s}{vol} — "
-        f"a fresh level to watch.")
+        f"a fresh level to watch."
+        f"{flow_line(chart, flow)}{extra}")
 
 
 # ── volume order blocks ────────────────────────────────────────────────
